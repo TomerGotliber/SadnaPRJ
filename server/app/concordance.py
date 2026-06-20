@@ -1,381 +1,490 @@
-"""Search, indexing and statistics over the concordance database.
+"""Concordance search, indexing and statistics.
 
-Context windows (before/match/after) are rebuilt from the stored raw lyrics
-using the same tokeniser as ingestion, so positions stay aligned with
-WORD_OCCURRENCES. Aggregate statistics are computed in Oracle with SQL.
+Python port of ``query_apis.ts``. Each function returns the same
+``{text, data, totalCount}`` (or plain string) shapes the React UI consumes,
+so the front end is unchanged.
 """
+from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from collections import defaultdict
+from typing import Any
 
-from . import text
-from .text import Token
+from . import repository
 
-
-@dataclass
-class SongDoc:
-    s_id: int
-    title: str
-    tokens: list[Token]
+_PHRASE_SPLIT = re.compile(r"[\s.,!?;:\"'()\[\]{}]+")
 
 
-# --- Loading & filters ------------------------------------------------------
-def _all_song_ids(conn) -> list[int]:
-    with conn.cursor() as cur:
-        cur.execute("SELECT s_id FROM songs")
-        return [r[0] for r in cur.fetchall()]
+def find_word_occurrences(
+    word: str, song_ids: list[int], limit: int, context_words: int
+) -> dict[str, Any]:
+    if not word.strip():
+        return {"text": "Please enter a word to search for.", "data": [], "totalCount": 0}
+    if not song_ids:
+        return {"text": "Please select at least one song.", "data": [], "totalCount": 0}
 
+    matches = repository.search_word_positions(word, song_ids)
+    if not matches:
+        return {"text": f'No occurrences of word "{word}" found.', "data": [], "totalCount": 0}
 
-def _resolve_ids(conn, song_ids: list[int]) -> list[int]:
-    return song_ids if song_ids else _all_song_ids(conn)
-
-
-def _in_binds(values, prefix: str):
-    binds = {f"{prefix}{i}": v for i, v in enumerate(values)}
-    placeholders = ",".join(f":{k}" for k in binds) or "NULL"
-    return placeholders, binds
-
-
-def load_song_docs(conn, song_ids: list[int]) -> list[SongDoc]:
-    ids = _resolve_ids(conn, song_ids)
-    if not ids:
-        return []
-    placeholders, binds = _in_binds(ids, "s")
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT s.s_id, s.title, l.content
-            FROM songs s
-            LEFT JOIN song_lyrics l ON l.s_id = s.s_id
-            WHERE s.s_id IN ({placeholders})
-            ORDER BY s.title
-            """,
-            binds,
-        )
-        docs = []
-        for s_id, title, content in cur.fetchall():
-            docs.append(SongDoc(s_id=s_id, title=title, tokens=text.tokenize_song(content or "")))
-    return docs
-
-
-def _occurrence(title: str, tokens: list[Token], index: int, span: int, length: int = 1) -> dict:
-    before, match, after = text.context_window(tokens, index, span, length)
-    head = tokens[index]
+    occurrences: list[dict[str, Any]] = []
+    for match in matches[:limit]:
+        context = repository.get_word_context(match["song_id"], match["position"], context_words)
+        if context:
+            occurrences.append(
+                {
+                    "songTitle": match["song_title"],
+                    "lineNumber": context["line_number"],
+                    "verseNumber": context["paragraph_number"],
+                    "wordPositionInSong": context["word_position_in_song"],
+                    "wordPositionInVerse": context["word_position_in_verse"],
+                    "word": word,
+                    "before": context["before"],
+                    "match": context["match"],
+                    "after": context["after"],
+                }
+            )
     return {
-        "songTitle": title,
-        "lineNumber": head.line_number,
-        "verseNumber": head.verse_number,
-        "wordPositionInSong": head.position,
-        "wordPositionInVerse": head.position_in_verse,
-        "word": " ".join(match),
-        "before": before,
-        "match": match,
-        "after": after,
+        "text": f'Found {len(matches)} occurrences of word "{word}"',
+        "data": occurrences,
+        "totalCount": len(matches),
     }
 
 
-# --- Word / phrase / group search ------------------------------------------
-def find_word_occurrences(conn, word: str, song_ids: list[int], limit: int, context: int) -> dict:
-    target = text.normalise(word)
-    docs = load_song_docs(conn, song_ids)
-    data: list[dict] = []
-    total = 0
-    for doc in docs:
-        for i, tok in enumerate(doc.tokens):
-            if tok.word == target:
-                total += 1
-                if len(data) < limit:
-                    data.append(_occurrence(doc.title, doc.tokens, i, context))
-    summary = f'Found {total} occurrence(s) of "{word}" in {len(docs)} song(s).'
-    return {"text": summary, "data": data, "totalCount": total}
-
-
-def find_phrase_occurrences(conn, phrase_id: int, song_ids: list[int], limit: int, context: int) -> dict:
-    with conn.cursor() as cur:
-        cur.execute("SELECT phrase FROM phrases WHERE p_id = :p", {"p": phrase_id})
-        row = cur.fetchone()
-    if not row:
+def find_phrase_occurrences(
+    phrase_id: int, song_ids: list[int], phrases: list[dict[str, Any]], limit: int, context_words: int
+) -> dict[str, Any]:
+    phrase = next((p for p in phrases if p["id"] == phrase_id), None)
+    if phrase is None:
         return {"text": "Phrase not found.", "data": [], "totalCount": 0}
-    phrase = row[0]
-    tokens = text.tokenize_words(phrase)
 
-    # Scope to songs the maintained phrase_occurrences table says contain it.
-    ids = _resolve_ids(conn, song_ids)
-    placeholders, binds = _in_binds(ids, "s")
-    binds["p"] = phrase_id
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT s_id, COUNT(*) FROM phrase_occurrences
-            WHERE p_id = :p AND s_id IN ({placeholders})
-            GROUP BY s_id
-            """,
-            binds,
+    phrase_matches = repository.search_phrase_occurrences(phrase_id, song_ids)
+    if not phrase_matches:
+        return {
+            "text": f'No occurrences of phrase "{phrase["text"]}" found.',
+            "data": [],
+            "totalCount": 0,
+        }
+
+    phrase_words = [w for w in _PHRASE_SPLIT.split(phrase["text"]) if w]
+    occurrences: list[dict[str, Any]] = []
+    for match in phrase_matches[:limit]:
+        context = repository.get_phrase_context(
+            match["song_id"], match["position"], len(phrase_words), context_words
         )
-        counts = {r[0]: r[1] for r in cur.fetchall()}
-
-    total = sum(counts.values())
-    data: list[dict] = []
-    for doc in load_song_docs(conn, list(counts.keys())):
-        starts = text.find_subsequence([t.word for t in doc.tokens], tokens)
-        for i in starts:
-            if len(data) < limit:
-                data.append(_occurrence(doc.title, doc.tokens, i, context, length=len(tokens)))
-    summary = f'Found {total} occurrence(s) of phrase "{phrase}" in {len(counts)} song(s).'
-    return {"text": summary, "data": data, "totalCount": total}
-
-
-def find_group_occurrences(conn, group_items: list[str], song_ids: list[int], limit: int, context: int) -> dict:
-    targets = {text.normalise(w) for w in group_items}
-    docs = load_song_docs(conn, song_ids)
-    data: list[dict] = []
-    total = 0
-    for doc in docs:
-        for i, tok in enumerate(doc.tokens):
-            if tok.word in targets:
-                total += 1
-                if len(data) < limit:
-                    data.append(_occurrence(doc.title, doc.tokens, i, context))
-    summary = f"Found {total} occurrence(s) of {len(targets)} group word(s) in {len(docs)} song(s)."
-    return {"text": summary, "data": data, "totalCount": total}
-
-
-# --- Word dictionary / index views -----------------------------------------
-def show_all_words_distinct(conn, song_ids: list[int], limit: int) -> str:
-    ids = _resolve_ids(conn, song_ids)
-    if not ids:
-        return "No songs selected."
-    placeholders, binds = _in_binds(ids, "s")
-    binds["lim"] = limit
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT word FROM (
-                SELECT DISTINCT w.word
-                FROM word_occurrences o JOIN words w ON w.w_id = o.w_id
-                WHERE o.s_id IN ({placeholders})
-                ORDER BY w.word
-            ) WHERE ROWNUM <= :lim
-            """,
-            binds,
-        )
-        words = [r[0] for r in cur.fetchall()]
-    header = f"=== Distinct words ({len(words)} shown) ===\n"
-    return header + "\n".join(words) if words else "No words found."
-
-
-def show_all_words_index(conn, song_ids: list[int], limit: int) -> str:
-    docs = load_song_docs(conn, song_ids)
-    index: dict[str, list[str]] = {}
-    for doc in docs:
-        for tok in doc.tokens:
-            index.setdefault(tok.word, []).append(
-                f"{doc.title}:v{tok.verse_number}:l{tok.line_number}:#{tok.position}"
-            )
-    lines = []
-    for word in sorted(index)[:limit]:
-        refs = index[word]
-        lines.append(f"{word} ({len(refs)}): " + "; ".join(refs[:20]))
-    header = f"=== Word index ({len(lines)} words) ===\n"
-    return header + "\n".join(lines) if lines else "No words found."
-
-
-def show_word_index(conn, word: str, song_ids: list[int], index_mode: str, limit: int) -> str:
-    target = text.normalise(word)
-    docs = load_song_docs(conn, song_ids)
-    lines: list[str] = []
-    for doc in docs:
-        for tok in doc.tokens:
-            if tok.word == target:
-                if index_mode == "structural":
-                    lines.append(
-                        f"{doc.title}: verse {tok.verse_number}, line {tok.line_number}, "
-                        f"word {tok.position_in_verse} in verse"
-                    )
-                else:  # technical / word position
-                    lines.append(
-                        f"{doc.title}: position {tok.position} "
-                        f"(line {tok.line_number}, char {tok.char_offset})"
-                    )
-                if len(lines) >= limit:
-                    break
-    if not lines:
-        return f'No occurrences of "{word}" found.'
-    return f'=== Index for "{word}" ({len(lines)}) ===\n' + "\n".join(lines)
-
-
-def locate_word_by_index(conn, index_str: str, song_ids: list[int], index_mode: str, context: int) -> dict:
-    docs = load_song_docs(conn, song_ids)
-    data: list[dict] = []
-
-    if index_mode == "word":
-        try:
-            target_pos = int(index_str.strip())
-        except ValueError:
-            return {"text": "Invalid word index.", "data": [], "totalCount": 0}
-        for doc in docs:
-            for i, tok in enumerate(doc.tokens):
-                if tok.position == target_pos:
-                    data.append(_occurrence(doc.title, doc.tokens, i, context))
-        label = f"word position {target_pos}"
-    else:  # structural: "verse,line,wordInLine"
-        parts = [p.strip() for p in index_str.split(",")]
-        if len(parts) != 3 or not all(p.isdigit() for p in parts):
-            return {"text": "Use the format verse,line,word.", "data": [], "totalCount": 0}
-        verse, line_in_verse, word_in_line = (int(p) for p in parts)
-        for doc in docs:
-            tok_index = _structural_lookup(doc.tokens, verse, line_in_verse, word_in_line)
-            if tok_index is not None:
-                data.append(_occurrence(doc.title, doc.tokens, tok_index, context))
-        label = f"verse {verse}, line {line_in_verse}, word {word_in_line}"
-
-    text_out = (
-        f"Found {len(data)} word(s) at {label}." if data else f"No word found at {label}."
-    )
-    return {"text": text_out, "data": data, "totalCount": len(data)}
-
-
-def _structural_lookup(tokens: list[Token], verse: int, line_in_verse: int, word_in_line: int):
-    """Resolve (verse, line-within-verse, word-within-line) to a token index."""
-    verse_lines = sorted({t.line_number for t in tokens if t.verse_number == verse})
-    if line_in_verse < 1 or line_in_verse > len(verse_lines):
-        return None
-    target_line = verse_lines[line_in_verse - 1]
-    line_tokens = [i for i, t in enumerate(tokens) if t.line_number == target_line]
-    if word_in_line < 1 or word_in_line > len(line_tokens):
-        return None
-    return line_tokens[word_in_line - 1]
-
-
-# --- Statistics -------------------------------------------------------------
-def get_stats(conn, song_ids: list[int]) -> dict:
-    ids = _resolve_ids(conn, song_ids)
-    placeholders, binds = _in_binds(ids, "s")
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT s.title, COUNT(o.w_position) AS cnt
-            FROM songs s LEFT JOIN word_occurrences o ON o.s_id = s.s_id
-            WHERE s.s_id IN ({placeholders})
-            GROUP BY s.title ORDER BY cnt DESC
-            """,
-            binds,
-        )
-        data = [{"song": r[0], "count": r[1]} for r in cur.fetchall()]
-    total = sum(d["count"] for d in data)
-    lines = [f"{d['song']}: {d['count']} words" for d in data]
-    summary = f"=== Word count by song (total {total}) ===\n" + "\n".join(lines)
-    return {"text": summary, "data": data}
-
-
-def get_word_frequency(conn, song_ids: list[int], limit: int) -> str:
-    result = get_most_used_words(conn, song_ids, limit)
-    return result["text"]
-
-
-def get_most_used_words(conn, song_ids: list[int], limit: int) -> dict:
-    ids = _resolve_ids(conn, song_ids)
-    placeholders, binds = _in_binds(ids, "s")
-    binds["lim"] = limit
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT word, cnt FROM (
-                SELECT w.word, COUNT(*) AS cnt
-                FROM word_occurrences o JOIN words w ON w.w_id = o.w_id
-                WHERE o.s_id IN ({placeholders})
-                GROUP BY w.word ORDER BY cnt DESC, w.word
-            ) WHERE ROWNUM <= :lim
-            """,
-            binds,
-        )
-        rows = cur.fetchall()
-        cur.execute(
-            f"SELECT COUNT(*) FROM word_occurrences WHERE s_id IN ({placeholders})",
-            {k: v for k, v in binds.items() if k != "lim"},
-        )
-        total = cur.fetchone()[0] or 1
-    data = [
-        {"word": w, "count": c, "percentage": round(c * 100.0 / total, 2)} for w, c in rows
-    ]
-    lines = [f"{d['word']}: {d['count']} ({d['percentage']}%)" for d in data]
-    summary = f"=== Most used words (top {limit}) ===\n" + "\n".join(lines)
-    return {"text": summary, "data": data}
-
-
-def get_words_by_length(conn, song_ids: list[int]) -> dict:
-    ids = _resolve_ids(conn, song_ids)
-    placeholders, binds = _in_binds(ids, "s")
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT LENGTH(w.word) AS len, w.word, COUNT(*) AS cnt
-            FROM word_occurrences o JOIN words w ON w.w_id = o.w_id
-            WHERE o.s_id IN ({placeholders})
-            GROUP BY LENGTH(w.word), w.word
-            ORDER BY len
-            """,
-            binds,
-        )
-        rows = cur.fetchall()
-    by_len: dict[int, dict] = {}
-    for length, word, cnt in rows:
-        bucket = by_len.setdefault(length, {"length": length, "count": 0, "words": []})
-        bucket["count"] += cnt
-        bucket["words"].append(word)
-    data = [by_len[k] for k in sorted(by_len)]
-    lines = [f"{d['length']} chars: {d['count']} occurrence(s)" for d in data]
-    summary = "=== Word appearances by length ===\n" + "\n".join(lines)
-    return {"text": summary, "data": data}
-
-
-def search_by_metadata(conn, search_string: str, limit: int) -> str:
-    pattern = f"%{search_string.lower()}%"
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT title, artist, album, release_year FROM (
-                SELECT title, artist, album, release_year
-                FROM songs
-                WHERE LOWER(title) LIKE :p OR LOWER(artist) LIKE :p
-                   OR LOWER(album) LIKE :p OR TO_CHAR(release_year) LIKE :p
-                ORDER BY title
-            ) WHERE ROWNUM <= :lim
-            """,
-            {"p": pattern, "lim": limit},
-        )
-        rows = cur.fetchall()
-    if not rows:
-        return f'No songs matched "{search_string}".'
-    lines = [
-        f"{t} — {a or 'Unknown'} ({al or 'n/a'}, {y or 'n/a'})" for t, a, al, y in rows
-    ]
-    return f'=== Songs matching "{search_string}" ({len(rows)}) ===\n' + "\n".join(lines)
-
-
-def show_full_song_lyrics(conn, song_ids: list[int]) -> dict:
-    docs_meta: list[dict] = []
-    ids = _resolve_ids(conn, song_ids)
-    placeholders, binds = _in_binds(ids, "s")
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            SELECT s.title, l.content
-            FROM songs s LEFT JOIN song_lyrics l ON l.s_id = s.s_id
-            WHERE s.s_id IN ({placeholders})
-            ORDER BY s.title
-            """,
-            binds,
-        )
-        for title, content in cur.fetchall():
-            docs_meta.append(
+        if context:
+            occurrences.append(
                 {
-                    "songTitle": title,
-                    "lineNumber": 1,
-                    "before": [],
-                    "match": [],
-                    "after": [],
-                    "content": content or "",
+                    "songTitle": match["song_title"],
+                    "lineNumber": context["line_number"],
+                    "verseNumber": context["paragraph_number"],
+                    "wordPositionInSong": context["word_position_in_song"],
+                    "wordPositionInVerse": context["word_position_in_verse"],
+                    "word": phrase["text"],
+                    "before": context["before"],
+                    "match": context["match"],
+                    "after": context["after"],
                 }
             )
-    summary = f"Showing full lyrics for {len(docs_meta)} song(s)."
-    return {"text": summary, "data": docs_meta, "totalCount": len(docs_meta)}
+    return {
+        "text": f'Found {len(phrase_matches)} occurrences of phrase "{phrase["text"]}"',
+        "data": occurrences,
+        "totalCount": len(phrase_matches),
+    }
+
+
+def find_group_occurrences(
+    group: dict[str, Any], song_ids: list[int], limit: int, context_words: int
+) -> dict[str, Any]:
+    all_occurrences: list[dict[str, Any]] = []
+    total_found = 0
+    for word in group.get("items", []):
+        word_results = find_word_occurrences(word.lower(), song_ids, limit, context_words)
+        if word_results["data"]:
+            for occ in word_results["data"]:
+                all_occurrences.append(
+                    {
+                        "songTitle": occ["songTitle"],
+                        "lineNumber": occ["lineNumber"],
+                        "verseNumber": occ["verseNumber"],
+                        "wordPositionInSong": occ["wordPositionInSong"],
+                        "wordPositionInVerse": occ["wordPositionInVerse"],
+                        "before": occ["before"],
+                        "match": occ["match"],
+                        "after": occ["after"],
+                        "word": word,
+                    }
+                )
+            total_found += word_results["totalCount"]
+
+    if not all_occurrences:
+        return {
+            "text": f'No occurrences found for any words in group "{group["name"]}".',
+            "data": [],
+            "totalCount": 0,
+        }
+    return {
+        "text": f'Found {total_found} occurrences for group "{group["name"]}"',
+        "data": all_occurrences,
+        "totalCount": total_found,
+    }
+
+
+def show_all_words_distinct(song_ids: list[int], limit: int) -> str:
+    words = repository.get_full_word_list(song_ids)
+    distinct: list[str] = list(dict.fromkeys(w["word"] for w in words))
+    return (
+        f"Total distinct words: {len(distinct)}\n\n"
+        + ", ".join(distinct[:limit])
+    )
+
+
+def show_all_words_index(song_ids: list[int], limit: int) -> str:
+    words = repository.get_full_word_list_by_song(song_ids)
+    if not words:
+        return "No words found in selected songs."
+
+    result = f"Total words: {len(words)}\n\n"
+    current_song_id = -1
+    song_word_index = 1
+    word_count = 0
+    for w in words:
+        if word_count >= limit:
+            break
+        if w["song_id"] != current_song_id:
+            if current_song_id != -1:
+                result += "\n"
+            result += f"=== {w['song_title']} ===\n"
+            current_song_id = w["song_id"]
+            song_word_index = 1
+        result += f"{song_word_index}: {w['word']}\n"
+        song_word_index += 1
+        word_count += 1
+    return result
+
+
+def locate_word_by_index(
+    index_str: str, song_ids: list[int], index_mode: str, context_words: int
+) -> dict[str, Any]:
+    if index_mode == "structural":
+        parts = index_str.split(",")
+        if len(parts) != 3:
+            return {
+                "text": "Please enter paragraph, line, and word position numbers.",
+                "data": [],
+                "totalCount": 0,
+            }
+        try:
+            paragraph_num, relative_line_num, word_pos_in_line = (int(p) for p in parts)
+        except ValueError:
+            return {
+                "text": "Please enter valid positive numbers for paragraph, line, and word position.",
+                "data": [],
+                "totalCount": 0,
+            }
+        if any(v <= 0 for v in (paragraph_num, relative_line_num, word_pos_in_line)):
+            return {
+                "text": "Please enter valid positive numbers for paragraph, line, and word position.",
+                "data": [],
+                "totalCount": 0,
+            }
+        if not song_ids:
+            return {"text": "Please select at least one song.", "data": [], "totalCount": 0}
+
+        rows = repository.locate_word_by_relative_index(
+            song_ids, paragraph_num, relative_line_num, word_pos_in_line
+        )
+        results: list[dict[str, Any]] = []
+        song_info: list[str] = []
+        for row in rows:
+            context = repository.get_word_context(row["song_id"], row["position"], context_words)
+            if context:
+                results.append(
+                    {
+                        "songTitle": row["song_title"],
+                        "lineNumber": context["line_number"],
+                        "verseNumber": context["paragraph_number"],
+                        "wordPositionInSong": context["word_position_in_song"],
+                        "wordPositionInVerse": context["word_position_in_verse"],
+                        "word": row["word"],
+                        "before": context["before"],
+                        "match": context["match"],
+                        "after": context["after"],
+                        "position": row["position"],
+                        "songPosition": context["word_position_in_song"],
+                        "paragraphNumber": context["paragraph_number"],
+                    }
+                )
+                song_info.append(
+                    f'{row["song_title"]}: "{row["word"]}" '
+                    f"(P{paragraph_num}, L{relative_line_num}, W{word_pos_in_line})"
+                )
+        if not results:
+            return {
+                "text": (
+                    f"No word found at paragraph {paragraph_num}, line {relative_line_num}, "
+                    f"word position {word_pos_in_line} in any selected song."
+                ),
+                "data": [],
+                "totalCount": 0,
+            }
+        return {
+            "text": (
+                f"Word at paragraph {paragraph_num}, line {relative_line_num}, "
+                f"position {word_pos_in_line} (found in {len(results)} of {len(song_ids)} songs)\n"
+                + ", ".join(song_info)
+            ),
+            "data": results,
+            "totalCount": len(results),
+        }
+
+    # index_mode == "word"
+    try:
+        index = int(index_str)
+    except ValueError:
+        return {
+            "text": "Please enter a valid positive number for the word position.",
+            "data": [],
+            "totalCount": 0,
+        }
+    if index <= 0:
+        return {
+            "text": "Please enter a valid positive number for the word position.",
+            "data": [],
+            "totalCount": 0,
+        }
+    if not song_ids:
+        return {"text": "Please select at least one song.", "data": [], "totalCount": 0}
+
+    rows = repository.locate_word_by_absolute_position_in_song(song_ids, index)
+    results = []
+    song_info = []
+    for r in rows:
+        context = repository.get_word_context(r["song_id"], r["position"], context_words)
+        if context:
+            results.append(
+                {
+                    "songTitle": r["song_title"],
+                    "lineNumber": context["line_number"],
+                    "verseNumber": context["paragraph_number"],
+                    "wordPositionInSong": context["word_position_in_song"],
+                    "wordPositionInVerse": context["word_position_in_verse"],
+                    "word": r["word"],
+                    "before": context["before"],
+                    "match": context["match"],
+                    "after": context["after"],
+                    "position": r["position"],
+                    "songPosition": context["word_position_in_song"],
+                    "paragraphNumber": r["paragraph_number"],
+                }
+            )
+            song_info.append(
+                f'{r["song_title"]}: "{r["word"]}" (position {context["word_position_in_song"]})'
+            )
+    if not results:
+        return {
+            "text": f"No word found at position {index} in any selected song.",
+            "data": [],
+            "totalCount": 0,
+        }
+    return {
+        "text": (
+            f"Words at position {index} (found in {len(results)} of {len(song_ids)} songs)\n"
+            + ", ".join(song_info)
+        ),
+        "data": results,
+        "totalCount": len(results),
+    }
+
+
+def show_full_song_lyrics(song_ids: list[int], songs: list[dict[str, Any]]) -> dict[str, Any]:
+    if not song_ids:
+        return {"text": "Please select at least one song.", "data": [], "totalCount": 0}
+
+    selected = [s for s in songs if s["id"] in song_ids]
+    all_lyrics = repository.get_lyrics_for_songs(song_ids)
+    lyrics_map = {l["song_id"]: l["content"] for l in all_lyrics}
+    data = [
+        {
+            "songTitle": song["title"],
+            "lineNumber": 1,
+            "before": [],
+            "match": [],
+            "after": [],
+            "content": lyrics_map.get(song["id"], ""),
+        }
+        for song in selected
+    ]
+    plural = "" if len(selected) == 1 else "s"
+    return {
+        "text": f"Showing lyrics for {len(selected)} song{plural}",
+        "data": data,
+        "totalCount": len(selected),
+    }
+
+
+def get_stats(song_ids: list[int], songs: list[dict[str, Any]]) -> dict[str, Any]:
+    selected = [s for s in songs if s["id"] in song_ids]
+    total_words = 0
+    song_data: list[dict[str, Any]] = []
+    for song in selected:
+        count = song.get("word_count") or 0
+        total_words += count
+        song_data.append({"song": song["title"], "count": count})
+    song_data.sort(key=lambda x: x["count"], reverse=True)
+    text = (
+        "Word Count Statistics:\n\n"
+        f"Total words (all selected songs): {total_words}\n\n"
+        + "\n".join(f"{item['song']}: {item['count']} words" for item in song_data)
+    )
+    return {"text": text, "data": song_data}
+
+
+def _frequency(song_ids: list[int]) -> tuple[dict[str, int], int]:
+    words = repository.get_full_word_list(song_ids)
+    freq: dict[str, int] = defaultdict(int)
+    for item in words:
+        freq[item["word"]] += 1
+    return freq, len(words)
+
+
+def get_word_frequency(song_ids: list[int], limit: int) -> str:
+    freq, _ = _frequency(song_ids)
+    ordered = sorted(freq.items(), key=lambda kv: kv[1], reverse=True)
+    return (
+        f"Word Frequency (Top {limit}):\n\n"
+        + "\n".join(f"{word}: {count}" for word, count in ordered[:limit])
+    )
+
+
+def get_most_used_words(song_ids: list[int], limit: int) -> dict[str, Any]:
+    freq, total = _frequency(song_ids)
+    ordered = sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    data = [
+        {
+            "word": word,
+            "count": count,
+            "percentage": (count / total * 100) if total else 0,
+        }
+        for word, count in ordered
+    ]
+    text = f"Most Used Words (Top {limit}):\n\n" + "\n".join(
+        f"{item['word']}: {item['count']} occurrences ({item['percentage']:.2f}%)"
+        for item in data
+    )
+    return {"text": text, "data": data}
+
+
+def get_words_by_length(song_ids: list[int]) -> dict[str, Any]:
+    freq, _ = _frequency(song_ids)
+    length_groups: dict[int, dict[str, Any]] = {}
+    for word, count in freq.items():
+        length = len(word)
+        grp = length_groups.setdefault(length, {"count": 0, "words": []})
+        grp["count"] += count
+        grp["words"].append(f"{word} ({count})")
+
+    def _count_in(label: str) -> int:
+        try:
+            return int(label.split("(")[1].split(")")[0])
+        except (IndexError, ValueError):
+            return 0
+
+    data = []
+    for length in sorted(length_groups):
+        grp = length_groups[length]
+        words_sorted = sorted(grp["words"], key=_count_in, reverse=True)
+        data.append({"length": length, "count": grp["count"], "words": words_sorted})
+
+    blocks = []
+    for item in data:
+        top_words = item["words"][:8]
+        remaining = len(item["words"]) - 8
+        block = (
+            f"═══ Length {item['length']} ═══\n"
+            f"Total occurrences: {item['count']}\n"
+            f"Unique words: {len(item['words'])}\n"
+            "Top words:\n"
+            + "\n".join(f"  • {w}" for w in top_words)
+            + (f"\n  ... and {remaining} more" if remaining > 0 else "")
+        )
+        blocks.append(block)
+    text = "Word Appearances by Length:\n\n" + "\n\n".join(blocks)
+    return {"text": text, "data": data}
+
+
+def search_by_metadata(search_string: str, songs: list[dict[str, Any]], limit: int) -> str:
+    if not search_string.strip():
+        return "Please enter a string to search for in metadata."
+    search_lower = search_string.lower()
+    try:
+        search_as_number = int(search_string)
+    except ValueError:
+        search_as_number = None
+
+    def matches(song: dict[str, Any]) -> bool:
+        return (
+            search_lower in (song.get("title") or "").lower()
+            or search_lower in (song.get("artist") or "").lower()
+            or search_lower in (song.get("album") or "").lower()
+            or (song.get("release_year") is not None and song["release_year"] == search_as_number)
+        )
+
+    matching = [s for s in songs if matches(s)]
+    if not matching:
+        return f'No songs found matching "{search_string}".'
+    return (
+        f'Found {len(matching)} songs matching "{search_string}":\n\n'
+        + "\n".join(
+            f"Title: {s['title']}\nArtist: {s.get('artist') or 'N/A'}\n"
+            f"Album: {s.get('album') or 'N/A'}\nYear: {s.get('release_year') or 'N/A'}\n---"
+            for s in matching[:limit]
+        )
+    )
+
+
+def show_word_index(word: str, song_ids: list[int], index_mode: str, limit: int) -> str:
+    if not word.strip():
+        return "Please enter a word to show in index."
+    if not song_ids:
+        return "Please select at least one song."
+
+    if index_mode == "structural":
+        rows = repository.get_word_index_structural(word, song_ids)
+        if not rows:
+            return f'No occurrences of word "{word}" found in selected songs.'
+
+        song_groups: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            sg = song_groups.setdefault(
+                r["song_id"], {"title": r["song_title"], "paragraphs": {}}
+            )
+            para = sg["paragraphs"].setdefault(r["paragraph_number"], {"lines": {}})
+            para["lines"].setdefault(r["relative_line"], []).append(r["word_pos_in_line"])
+
+        result = f'Structural index for word "{word}" ({len(rows)} total occurrences):\n\n'
+        for group in list(song_groups.values())[:limit]:
+            result += f"=== {group['title']} ===\n"
+            for paragraph_num, paragraph in group["paragraphs"].items():
+                result += f"  Paragraph {paragraph_num}:\n"
+                for relative_line, positions in paragraph["lines"].items():
+                    result += f"    Line {relative_line}: word {', '.join(map(str, positions))}\n"
+            result += "\n"
+        return result
+
+    matches = repository.search_word_positions(word, song_ids)
+    if not matches:
+        return f'No occurrences of word "{word}" found in selected songs.'
+    song_groups = {}
+    for m in matches:
+        ctx = repository.get_word_context(m["song_id"], m["position"], 0)
+        if not ctx:
+            continue
+        sg = song_groups.setdefault(m["song_id"], {"title": m["song_title"], "relPositions": []})
+        sg["relPositions"].append(ctx["word_position_in_song"])
+    result = f'Word index for word "{word}" ({len(matches)} total occurrences):\n\n'
+    for group in list(song_groups.values())[:limit]:
+        rel = sorted(group["relPositions"])
+        result += f"=== {group['title']} ===\n"
+        result += f"  Positions: {', '.join(map(str, rel))}\n\n"
+    return result

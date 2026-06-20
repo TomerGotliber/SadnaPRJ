@@ -1,20 +1,40 @@
-"""Oracle connection pool and small query helpers (python-oracledb, thin mode)."""
+"""Oracle database access layer (python-oracledb, thin mode).
+
+Holds the connection pool, schema bootstrap (DDL matching the approved ERD),
+and small helpers that make the rest of the code read like the original
+SQLite service: fetch rows as dicts, run statements, and handle ``IN (...)``
+binds for variable-length id lists.
+
+Table / column names follow the approved design document:
+  songs(s_id, title, artist, album, release_year)
+  words(w_id, word)
+  word_occurrences(s_id, w_id, w_position, line_number, char_offset, paragraph_number)
+  word_groups(g_id, name)
+  word_group_members(g_id, w_id)
+  phrases(p_id, phrase)
+  phrase_occurrences(s_id, p_id, p_position)
+
+``paragraph_number`` is kept in word_occurrences (beyond the minimal ERD) so the
+structural "verse / line within verse" queries required by the spec can be
+answered directly from the word-position table.
+"""
+from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Iterable
 
 import oracledb
 
 from . import config
 
-# Return CLOB/BLOB columns as plain str/bytes instead of LOB locator objects.
-oracledb.defaults.fetch_lobs = False
-
-_pool: "oracledb.ConnectionPool | None" = None
+_pool: oracledb.ConnectionPool | None = None
 
 
+# --------------------------------------------------------------------------
+# Pool lifecycle
+# --------------------------------------------------------------------------
 def init_pool() -> None:
-    """Create the global connection pool. Call once at application startup."""
+    """Create the connection pool and ensure the schema exists. Idempotent."""
     global _pool
     if _pool is not None:
         return
@@ -22,24 +42,25 @@ def init_pool() -> None:
         user=config.ORACLE_USER,
         password=config.ORACLE_PASSWORD,
         dsn=config.ORACLE_DSN,
-        min=config.POOL_MIN,
-        max=config.POOL_MAX,
+        min=config.ORACLE_POOL_MIN,
+        max=config.ORACLE_POOL_MAX,
         increment=1,
     )
+    create_schema()
 
 
 def close_pool() -> None:
     global _pool
     if _pool is not None:
-        _pool.close(force=True)
+        _pool.close()
         _pool = None
 
 
 @contextmanager
-def get_conn() -> Iterator["oracledb.Connection"]:
-    """Acquire a pooled connection for the duration of the context."""
+def get_connection():
+    """Acquire a pooled connection (auto-released to the pool on exit)."""
     if _pool is None:
-        raise RuntimeError("Connection pool is not initialised")
+        init_pool()
     conn = _pool.acquire()
     try:
         yield conn
@@ -47,31 +68,165 @@ def get_conn() -> Iterator["oracledb.Connection"]:
         _pool.release(conn)
 
 
-def db_conn() -> Iterator["oracledb.Connection"]:
-    """FastAPI dependency that yields a pooled connection."""
-    with get_conn() as conn:
-        yield conn
+# --------------------------------------------------------------------------
+# Row helpers
+# --------------------------------------------------------------------------
+def _rows_to_dicts(cursor) -> list[dict[str, Any]]:
+    """Map a cursor's rows into dicts keyed by lowercased column names.
 
-
-def rows_as_dicts(cursor: "oracledb.Cursor") -> list[dict[str, Any]]:
-    """Materialise a cursor's rows as a list of lower-cased-key dicts."""
+    Oracle returns identifiers upper-cased; lowercasing keeps the rest of the
+    code (and the JSON the React client expects) in snake_case.
+    """
     cols = [d[0].lower() for d in cursor.description]
     return [dict(zip(cols, row)) for row in cursor.fetchall()]
 
 
-def fetch_all(conn: "oracledb.Connection", sql: str, params: Any = None) -> list[dict[str, Any]]:
-    with conn.cursor() as cur:
+def fetch_all(sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        cur = conn.cursor()
         cur.execute(sql, params or {})
-        return rows_as_dicts(cur)
+        return _rows_to_dicts(cur)
 
 
-def fetch_one(conn: "oracledb.Connection", sql: str, params: Any = None) -> dict[str, Any] | None:
-    rows = fetch_all(conn, sql, params)
+def fetch_one(sql: str, params: dict | None = None) -> dict[str, Any] | None:
+    rows = fetch_all(sql, params)
     return rows[0] if rows else None
 
 
-def fetch_scalar(conn: "oracledb.Connection", sql: str, params: Any = None) -> Any:
-    with conn.cursor() as cur:
+def execute(sql: str, params: dict | None = None) -> None:
+    with get_connection() as conn:
+        cur = conn.cursor()
         cur.execute(sql, params or {})
-        row = cur.fetchone()
-        return row[0] if row else None
+        conn.commit()
+
+
+def bind_in(prefix: str, values: Iterable[Any]) -> tuple[str, dict[str, Any]]:
+    """Build an ``IN (...)`` placeholder string + bind dict for a value list.
+
+    Example: bind_in("sid", [3, 7]) -> (":sid0, :sid1", {"sid0": 3, "sid1": 7})
+    """
+    values = list(values)
+    names = [f"{prefix}{i}" for i in range(len(values))]
+    placeholder = ", ".join(f":{n}" for n in names)
+    binds = {n: v for n, v in zip(names, values)}
+    return placeholder, binds
+
+
+# --------------------------------------------------------------------------
+# Schema
+# --------------------------------------------------------------------------
+# Oracle has no "CREATE TABLE IF NOT EXISTS"; we run each statement and ignore
+# the "name is already used by an existing object" error (ORA-00955).
+_DDL: list[str] = [
+    """
+    CREATE TABLE songs (
+        s_id          NUMBER GENERATED BY DEFAULT AS IDENTITY,
+        title         VARCHAR2(1000) NOT NULL,
+        artist        VARCHAR2(1000),
+        album         VARCHAR2(1000),
+        release_year  NUMBER,
+        CONSTRAINT pk_songs PRIMARY KEY (s_id),
+        CONSTRAINT uq_songs_title_artist UNIQUE (title, artist)
+    )
+    """,
+    """
+    CREATE TABLE words (
+        w_id  NUMBER GENERATED BY DEFAULT AS IDENTITY,
+        word  VARCHAR2(1000) NOT NULL,
+        CONSTRAINT pk_words PRIMARY KEY (w_id),
+        CONSTRAINT uq_words_word UNIQUE (word)
+    )
+    """,
+    """
+    CREATE TABLE word_occurrences (
+        s_id              NUMBER NOT NULL,
+        w_id              NUMBER NOT NULL,
+        w_position        NUMBER NOT NULL,
+        line_number       NUMBER NOT NULL,
+        char_offset       NUMBER NOT NULL,
+        paragraph_number  NUMBER DEFAULT 1 NOT NULL,
+        CONSTRAINT pk_word_occ PRIMARY KEY (s_id, w_position),
+        CONSTRAINT fk_word_occ_song FOREIGN KEY (s_id)
+            REFERENCES songs (s_id) ON DELETE CASCADE,
+        CONSTRAINT fk_word_occ_word FOREIGN KEY (w_id)
+            REFERENCES words (w_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE word_groups (
+        g_id  NUMBER GENERATED BY DEFAULT AS IDENTITY,
+        name  VARCHAR2(1000) NOT NULL,
+        CONSTRAINT pk_word_groups PRIMARY KEY (g_id),
+        CONSTRAINT uq_word_groups_name UNIQUE (name)
+    )
+    """,
+    """
+    CREATE TABLE word_group_members (
+        g_id  NUMBER NOT NULL,
+        w_id  NUMBER NOT NULL,
+        CONSTRAINT pk_word_group_members PRIMARY KEY (g_id, w_id),
+        CONSTRAINT fk_wgm_group FOREIGN KEY (g_id)
+            REFERENCES word_groups (g_id) ON DELETE CASCADE,
+        CONSTRAINT fk_wgm_word FOREIGN KEY (w_id)
+            REFERENCES words (w_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE phrases (
+        p_id    NUMBER GENERATED BY DEFAULT AS IDENTITY,
+        phrase  VARCHAR2(4000) NOT NULL,
+        CONSTRAINT pk_phrases PRIMARY KEY (p_id),
+        CONSTRAINT uq_phrases_phrase UNIQUE (phrase)
+    )
+    """,
+    """
+    CREATE TABLE phrase_occurrences (
+        s_id        NUMBER NOT NULL,
+        p_id        NUMBER NOT NULL,
+        p_position  NUMBER NOT NULL,
+        CONSTRAINT pk_phrase_occ PRIMARY KEY (s_id, p_id, p_position),
+        CONSTRAINT fk_phrase_occ_song FOREIGN KEY (s_id)
+            REFERENCES songs (s_id) ON DELETE CASCADE,
+        CONSTRAINT fk_phrase_occ_phrase FOREIGN KEY (p_id)
+            REFERENCES phrases (p_id) ON DELETE CASCADE
+    )
+    """,
+    # Helper view: word frequency per song.
+    """
+    CREATE VIEW vw_word_freq AS
+        SELECT s_id, w_id, COUNT(*) AS frequency
+        FROM   word_occurrences
+        GROUP  BY s_id, w_id
+    """,
+]
+
+
+def create_schema() -> None:
+    with get_connection() as conn:
+        cur = conn.cursor()
+        for ddl in _DDL:
+            try:
+                cur.execute(ddl)
+            except oracledb.DatabaseError as exc:
+                (err,) = exc.args
+                # ORA-00955: name is already used by an existing object.
+                if err.code != 955:
+                    raise
+        conn.commit()
+
+
+def restart_identity(table: str, column: str, start_with: int) -> None:
+    """Move an IDENTITY column's high-water mark to ``start_with``.
+
+    Needed after a bulk XML import that inserts explicit ids, so subsequently
+    auto-generated ids don't collide with imported ones.
+    """
+    sql = (
+        f"ALTER TABLE {table} MODIFY ({column} "
+        f"GENERATED BY DEFAULT AS IDENTITY (START WITH {start_with}))"
+    )
+    try:
+        execute(sql)
+    except oracledb.DatabaseError:
+        # Best-effort; not fatal if the DB version rejects the reseed.
+        pass

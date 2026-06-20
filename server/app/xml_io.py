@@ -1,109 +1,159 @@
-"""XML backup (export) and restore (import).
+"""XML backup import/export.
 
-Export serialises the human-authored data (songs + lyrics, phrases, groups).
-Import wipes the database and rebuilds it through the normal repository calls,
-so words, word_occurrences and — importantly — phrase_occurrences are
-regenerated and stay consistent (the teacher's invariant survives a restore).
+Python port of ``import_export_apis.ts``. Produces and consumes the exact same
+``<backup>`` structure as the original app (see backup.xml), so existing
+backups remain compatible in both directions.
 """
+from __future__ import annotations
 
-from xml.etree import ElementTree as ET
+import xml.etree.ElementTree as ET
+from typing import Any
 
-from . import models, repository
-
-
-def export_xml(conn) -> str:
-    root = ET.Element("concordance")
-
-    phrases_el = ET.SubElement(root, "phrases")
-    for phrase in repository.list_phrases(conn):
-        ET.SubElement(phrases_el, "phrase", {"text": phrase["text"]})
-
-    groups_el = ET.SubElement(root, "groups")
-    for group in repository.list_groups(conn):
-        g_el = ET.SubElement(groups_el, "group", {"name": group["name"]})
-        for word in group["items"]:
-            ET.SubElement(g_el, "word").text = word
-
-    songs_el = ET.SubElement(root, "songs")
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT s.title, s.artist, s.album, s.release_year, l.content
-            FROM songs s LEFT JOIN song_lyrics l ON l.s_id = s.s_id
-            ORDER BY s.title
-            """
-        )
-        for title, artist, album, year, content in cur.fetchall():
-            attrs = {"title": title or ""}
-            if artist:
-                attrs["artist"] = artist
-            if album:
-                attrs["album"] = album
-            if year is not None:
-                attrs["year"] = str(year)
-            s_el = ET.SubElement(songs_el, "song", attrs)
-            ET.SubElement(s_el, "lyrics").text = content or ""
-
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+from . import repository
 
 
-def _wipe(conn) -> None:
-    with conn.cursor() as cur:
-        # ON DELETE CASCADE handles word_occurrences / members / occurrences.
-        for table in ("phrase_occurrences", "word_group_members", "word_occurrences",
-                      "song_lyrics", "songs", "phrases", "words", "word_groups"):
-            cur.execute(f"DELETE FROM {table}")
-    conn.commit()
+# --------------------------------------------------------------------------
+# Export
+# --------------------------------------------------------------------------
+def _escape(value: Any) -> str:
+    s = str(value)
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("'", "&apos;")
+        .replace('"', "&quot;")
+    )
 
 
-def import_xml(conn, xml_bytes: bytes) -> dict:
+def _singular(name: str) -> str:
+    # Mirrors the TS serializer: drop a trailing "s", else append "Item".
+    return name[:-1] if name.endswith("s") else name + "Item"
+
+
+def _serialize_node(out: list[str], node: Any, name: str, indent: str) -> None:
+    if isinstance(node, list):
+        out.append(f"{indent}<{name}>\n")
+        child = _singular(name)
+        for item in node:
+            _serialize_node(out, item, child, indent + "  ")
+        out.append(f"{indent}</{name}>\n")
+    elif isinstance(node, dict):
+        out.append(f"{indent}<{name}>\n")
+        for key, value in node.items():
+            if key == "items" and isinstance(value, list):
+                for item in value:
+                    out.append(f"{indent}  <item>{_escape(item)}</item>\n")
+            else:
+                _serialize_node(out, value, key, indent + "  ")
+        out.append(f"{indent}</{name}>\n")
+    else:
+        # None becomes an empty element, matching String(null) -> "null"? The TS
+        # used String(node); for null fields the original wrote "null". We keep
+        # empty text for None so re-import treats it as null.
+        text = "" if node is None else _escape(node)
+        out.append(f"{indent}<{name}>{text}</{name}>\n")
+
+
+def export_xml() -> str:
+    data = repository.export_data()
+    out: list[str] = ['<?xml version="1.0" encoding="UTF-8"?>\n<backup>\n']
+    for key, value in data.items():
+        _serialize_node(out, value, key, "  ")
+    out.append("</backup>")
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------
+# Import
+# --------------------------------------------------------------------------
+def _text(elem: ET.Element, tag: str) -> str | None:
+    child = elem.find(tag)
+    if child is None or child.text is None:
+        return None
+    return child.text
+
+
+def _int(elem: ET.Element, tag: str) -> int | None:
+    text = _text(elem, tag)
+    if text is None or text.strip() == "" or text.strip().lower() == "null":
+        return None
     try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
-        raise ValueError(f"Invalid XML: {exc}") from exc
+        return int(text)
+    except ValueError:
+        return None
 
-    _wipe(conn)
 
-    # Phrases first, so that songs added afterwards populate phrase_occurrences.
-    n_phrases = 0
-    for phrase_el in root.findall("./phrases/phrase"):
-        phrase_text = (phrase_el.get("text") or phrase_el.text or "").strip()
-        if phrase_text:
-            try:
-                repository.add_phrase(conn, phrase_text)
-                n_phrases += 1
-            except ValueError:
-                pass  # skip duplicates
+def import_xml(xml_string: str) -> None:
+    root = ET.fromstring(xml_string)
 
-    n_groups = 0
-    for group_el in root.findall("./groups/group"):
-        name = (group_el.get("name") or "").strip()
-        if not name:
+    data: dict[str, Any] = {
+        "songs": [],
+        "phrases": [],
+        "wordGroups": [],
+        "words": [],
+        "wordOccurrences": [],
+        "phraseOccurrences": [],
+    }
+
+    for el in root.iter("song"):
+        sid = _int(el, "id")
+        if sid is None:
             continue
-        try:
-            g_id = repository.add_group(conn, name)
-            n_groups += 1
-        except ValueError:
-            continue
-        for word_el in group_el.findall("word"):
-            if word_el.text and word_el.text.strip():
-                repository.add_word_to_group(conn, g_id, word_el.text.strip())
-
-    n_songs = 0
-    for song_el in root.findall("./songs/song"):
-        year_attr = song_el.get("year")
-        song = models.SongInput(
-            title=song_el.get("title") or "Untitled",
-            artist=song_el.get("artist"),
-            album=song_el.get("album"),
-            release_year=int(year_attr) if year_attr and year_attr.isdigit() else None,
+        data["songs"].append(
+            {
+                "id": sid,
+                "title": _text(el, "title"),
+                "artist": _text(el, "artist"),
+                "album": _text(el, "album"),
+                "release_year": _int(el, "release_year"),
+            }
         )
-        lyrics_el = song_el.find("lyrics")
-        lyrics = lyrics_el.text if lyrics_el is not None and lyrics_el.text else ""
-        try:
-            repository.add_song(conn, song, lyrics)
-            n_songs += 1
-        except ValueError:
-            pass  # skip duplicate songs
 
-    return {"songs": n_songs, "phrases": n_phrases, "groups": n_groups}
+    for el in root.iter("phrase"):
+        pid = _int(el, "id")
+        if pid is None:
+            continue
+        data["phrases"].append({"id": pid, "text": _text(el, "text")})
+
+    for el in root.iter("wordGroup"):
+        gid = _int(el, "id")
+        if gid is None:
+            continue
+        items = [item.text for item in el.iter("item") if item.text]
+        data["wordGroups"].append({"id": gid, "name": _text(el, "name"), "items": items})
+
+    for el in root.iter("word"):
+        wid = _int(el, "id")
+        word = _text(el, "word")
+        if wid is not None and word is not None:
+            data["words"].append({"id": wid, "word": word})
+
+    for el in root.iter("wordOccurrence"):
+        song_id = _int(el, "song_id")
+        word_id = _int(el, "word_id")
+        position = _int(el, "position")
+        if song_id is None or word_id is None or position is None:
+            continue
+        data["wordOccurrences"].append(
+            {
+                "song_id": song_id,
+                "word_id": word_id,
+                "position": position,
+                "line_number": _int(el, "line_number"),
+                "char_offset": _int(el, "char_offset"),
+                "paragraph_number": _int(el, "paragraph_number"),
+            }
+        )
+
+    for el in root.iter("phraseOccurrence"):
+        song_id = _int(el, "song_id")
+        phrase_id = _int(el, "phrase_id")
+        position = _int(el, "position")
+        if song_id is None or phrase_id is None or position is None:
+            continue
+        data["phraseOccurrences"].append(
+            {"song_id": song_id, "phrase_id": phrase_id, "position": position}
+        )
+
+    repository.import_data(data)

@@ -1,29 +1,29 @@
-"""FastAPI application exposing the concordance HTTP API.
+"""FastAPI application exposing the concordance backend over HTTP.
 
-The endpoint paths and JSON shapes match exactly what the React frontend
-expects (see ``src/backend/apis/*.ts``).
+The React front end calls these endpoints through thin TypeScript HTTP-client
+services that preserve the original method signatures and return shapes.
 """
+from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile
+import oracledb
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
 
-from . import concordance, config, db, models, repository, schema, xml_io
+from . import concordance, config, db, repository, xml_io
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_app: FastAPI):
     db.init_pool()
-    with db.get_conn() as conn:
-        schema.ensure_schema(conn)
     yield
     db.close_pool()
 
 
 app = FastAPI(title="Concordance API", version="1.0.0", lifespan=lifespan)
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.CORS_ORIGINS,
@@ -33,176 +33,281 @@ app.add_middleware(
 )
 
 
-def conn_dep():
-    yield from db.db_conn()
+# --------------------------------------------------------------------------
+# Error handling: surface DB/validation errors as 400s with a clean message.
+# --------------------------------------------------------------------------
+@app.exception_handler(ValueError)
+async def _value_error_handler(_request, exc: ValueError):
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
-# --- Health -----------------------------------------------------------------
+@app.exception_handler(oracledb.DatabaseError)
+async def _oracle_error_handler(_request, exc: oracledb.DatabaseError):
+    from fastapi.responses import JSONResponse
+
+    (err,) = exc.args
+    message = getattr(err, "message", str(exc))
+    return JSONResponse(status_code=400, content={"detail": message})
+
+
+# --------------------------------------------------------------------------
+# Request models
+# --------------------------------------------------------------------------
+class SongIn(BaseModel):
+    title: str
+    artist: str | None = None
+    album: str | None = None
+    release_year: int | None = None
+
+
+class AddSongRequest(BaseModel):
+    song: SongIn
+    lyrics: str = ""
+
+
+class SongIdsRequest(BaseModel):
+    songIds: list[int] = []
+
+
+class TextRequest(BaseModel):
+    text: str
+
+
+class NameRequest(BaseModel):
+    name: str
+
+
+class WordRequest(BaseModel):
+    word: str
+
+
+class WordSearchRequest(BaseModel):
+    word: str
+    songIds: list[int] = []
+    limit: int = 100
+    contextWords: int = 5
+
+
+class PhraseSearchRequest(BaseModel):
+    phraseId: int
+    songIds: list[int] = []
+    limit: int = 100
+    contextWords: int = 5
+
+
+class GroupSearchRequest(BaseModel):
+    group: dict[str, Any]
+    songIds: list[int] = []
+    limit: int = 100
+    contextWords: int = 5
+
+
+class LimitRequest(BaseModel):
+    songIds: list[int] = []
+    limit: int = 100
+
+
+class LocateRequest(BaseModel):
+    indexStr: str
+    songIds: list[int] = []
+    indexMode: str = "word"
+    contextWords: int = 5
+
+
+class WordIndexRequest(BaseModel):
+    word: str
+    songIds: list[int] = []
+    indexMode: str = "word"
+    limit: int = 100
+
+
+class MetadataRequest(BaseModel):
+    searchString: str
+    limit: int = 100
+
+
+# --------------------------------------------------------------------------
+# Health
+# --------------------------------------------------------------------------
 @app.get("/api/health")
-def health():
+def health() -> dict[str, bool]:
     return {"ready": True}
 
 
-# --- Songs ------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Songs
+# --------------------------------------------------------------------------
 @app.get("/api/songs")
-def get_songs(conn=Depends(conn_dep)):
-    return repository.list_songs(conn)
+def list_songs() -> list[dict[str, Any]]:
+    return repository.get_songs()
 
 
-@app.post("/api/songs", status_code=201)
-def add_song(req: models.AddSongRequest, conn=Depends(conn_dep)):
-    try:
-        repository.add_song(conn, req.song, req.lyrics)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    return {"ok": True}
+@app.post("/api/songs", status_code=204)
+def add_song(req: AddSongRequest) -> Response:
+    repository.add_song(req.song.model_dump(), req.lyrics)
+    return Response(status_code=204)
 
 
 @app.delete("/api/songs/{song_id}", status_code=204)
-def delete_song(song_id: int, conn=Depends(conn_dep)):
-    repository.delete_song(conn, song_id)
+def delete_song(song_id: int) -> Response:
+    repository.delete_song(song_id)
     return Response(status_code=204)
 
 
 @app.post("/api/lyrics")
-def get_lyrics(req: models.LyricsRequest, conn=Depends(conn_dep)):
-    return repository.get_lyrics(conn, req.songIds)
+def get_lyrics(req: SongIdsRequest) -> list[dict[str, Any]]:
+    return repository.get_lyrics_for_songs(req.songIds)
 
 
-# --- Phrases ----------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Phrases
+# --------------------------------------------------------------------------
 @app.get("/api/phrases")
-def get_phrases(conn=Depends(conn_dep)):
-    return repository.list_phrases(conn)
+def list_phrases() -> list[dict[str, Any]]:
+    return repository.get_phrases()
 
 
-@app.post("/api/phrases", status_code=201)
-def add_phrase(req: models.PhraseRequest, conn=Depends(conn_dep)):
-    try:
-        repository.add_phrase(conn, req.text)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    return {"ok": True}
+@app.post("/api/phrases", status_code=204)
+def add_phrase(req: TextRequest) -> Response:
+    repository.add_phrase(req.text)
+    return Response(status_code=204)
 
 
 @app.delete("/api/phrases/{phrase_id}", status_code=204)
-def delete_phrase(phrase_id: int, conn=Depends(conn_dep)):
-    repository.delete_phrase(conn, phrase_id)
+def delete_phrase(phrase_id: int) -> Response:
+    repository.delete_phrase(phrase_id)
     return Response(status_code=204)
 
 
-# --- Groups -----------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Groups
+# --------------------------------------------------------------------------
 @app.get("/api/groups")
-def get_groups(conn=Depends(conn_dep)):
-    return repository.list_groups(conn)
+def list_groups() -> list[dict[str, Any]]:
+    return repository.get_groups()
 
 
-@app.post("/api/groups", status_code=201)
-def add_group(req: models.GroupRequest, conn=Depends(conn_dep)):
-    try:
-        repository.add_group(conn, req.name)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    return {"ok": True}
+@app.post("/api/groups", status_code=204)
+def add_group(req: NameRequest) -> Response:
+    repository.add_group(req.name)
+    return Response(status_code=204)
 
 
 @app.delete("/api/groups/{group_id}", status_code=204)
-def delete_group(group_id: int, conn=Depends(conn_dep)):
-    repository.delete_group(conn, group_id)
+def delete_group(group_id: int) -> Response:
+    repository.delete_group(group_id)
     return Response(status_code=204)
 
 
-@app.post("/api/groups/{group_id}/items", status_code=201)
-def add_group_item(group_id: int, req: models.GroupItemRequest, conn=Depends(conn_dep)):
-    repository.add_word_to_group(conn, group_id, req.word)
-    return {"ok": True}
+@app.post("/api/groups/{group_id}/items", status_code=204)
+def add_item(group_id: int, req: WordRequest) -> Response:
+    repository.add_item_to_group(group_id, req.word)
+    return Response(status_code=204)
 
 
-@app.post("/api/groups/{group_id}/items/delete")
-def remove_group_item(group_id: int, req: models.GroupItemRequest, conn=Depends(conn_dep)):
-    repository.remove_word_from_group(conn, group_id, req.word)
-    return {"ok": True}
+@app.post("/api/groups/{group_id}/items/delete", status_code=204)
+def delete_item(group_id: int, req: WordRequest) -> Response:
+    repository.delete_item_from_group(group_id, req.word)
+    return Response(status_code=204)
 
 
-# --- Concordance: search ----------------------------------------------------
+# --------------------------------------------------------------------------
+# Concordance / queries / stats
+# --------------------------------------------------------------------------
 @app.post("/api/concordance/word")
-def concordance_word(req: models.WordSearchRequest, conn=Depends(conn_dep)):
-    return concordance.find_word_occurrences(conn, req.word, req.songIds, req.limit, req.contextWords)
+def c_word(req: WordSearchRequest) -> dict[str, Any]:
+    return concordance.find_word_occurrences(req.word, req.songIds, req.limit, req.contextWords)
 
 
 @app.post("/api/concordance/phrase")
-def concordance_phrase(req: models.PhraseSearchRequest, conn=Depends(conn_dep)):
-    return concordance.find_phrase_occurrences(conn, req.phraseId, req.songIds, req.limit, req.contextWords)
+def c_phrase(req: PhraseSearchRequest) -> dict[str, Any]:
+    phrases = repository.get_phrases()
+    return concordance.find_phrase_occurrences(
+        req.phraseId, req.songIds, phrases, req.limit, req.contextWords
+    )
 
 
 @app.post("/api/concordance/group")
-def concordance_group(req: models.GroupSearchRequest, conn=Depends(conn_dep)):
-    return concordance.find_group_occurrences(conn, req.group.items, req.songIds, req.limit, req.contextWords)
+def c_group(req: GroupSearchRequest) -> dict[str, Any]:
+    return concordance.find_group_occurrences(req.group, req.songIds, req.limit, req.contextWords)
 
 
-# --- Concordance: dictionary / index ---------------------------------------
 @app.post("/api/concordance/words-distinct")
-def words_distinct(req: models.SongIdsLimitRequest, conn=Depends(conn_dep)):
-    return {"text": concordance.show_all_words_distinct(conn, req.songIds, req.limit)}
+def c_words_distinct(req: LimitRequest) -> dict[str, str]:
+    return {"text": concordance.show_all_words_distinct(req.songIds, req.limit)}
 
 
 @app.post("/api/concordance/words-index")
-def words_index(req: models.SongIdsLimitRequest, conn=Depends(conn_dep)):
-    return {"text": concordance.show_all_words_index(conn, req.songIds, req.limit)}
-
-
-@app.post("/api/concordance/word-index")
-def word_index(req: models.WordIndexRequest, conn=Depends(conn_dep)):
-    return {"text": concordance.show_word_index(conn, req.word, req.songIds, req.indexMode, req.limit)}
+def c_words_index(req: LimitRequest) -> dict[str, str]:
+    return {"text": concordance.show_all_words_index(req.songIds, req.limit)}
 
 
 @app.post("/api/concordance/locate")
-def locate(req: models.LocateRequest, conn=Depends(conn_dep)):
-    return concordance.locate_word_by_index(conn, req.indexStr, req.songIds, req.indexMode, req.contextWords)
+def c_locate(req: LocateRequest) -> dict[str, Any]:
+    return concordance.locate_word_by_index(
+        req.indexStr, req.songIds, req.indexMode, req.contextWords
+    )
 
 
-# --- Concordance: statistics ------------------------------------------------
 @app.post("/api/concordance/stats")
-def stats(req: models.SongIdsRequest, conn=Depends(conn_dep)):
-    return concordance.get_stats(conn, req.songIds)
+def c_stats(req: SongIdsRequest) -> dict[str, Any]:
+    songs = repository.get_songs()
+    return concordance.get_stats(req.songIds, songs)
 
 
 @app.post("/api/concordance/word-frequency")
-def word_frequency(req: models.SongIdsLimitRequest, conn=Depends(conn_dep)):
-    return {"text": concordance.get_word_frequency(conn, req.songIds, req.limit)}
+def c_word_freq(req: LimitRequest) -> dict[str, str]:
+    return {"text": concordance.get_word_frequency(req.songIds, req.limit)}
 
 
 @app.post("/api/concordance/most-used")
-def most_used(req: models.SongIdsLimitRequest, conn=Depends(conn_dep)):
-    return concordance.get_most_used_words(conn, req.songIds, req.limit)
+def c_most_used(req: LimitRequest) -> dict[str, Any]:
+    return concordance.get_most_used_words(req.songIds, req.limit)
 
 
 @app.post("/api/concordance/words-by-length")
-def words_by_length(req: models.SongIdsRequest, conn=Depends(conn_dep)):
-    return concordance.get_words_by_length(conn, req.songIds)
+def c_words_by_length(req: SongIdsRequest) -> dict[str, Any]:
+    return concordance.get_words_by_length(req.songIds)
 
 
 @app.post("/api/concordance/search-metadata")
-def search_metadata(req: models.SearchMetadataRequest, conn=Depends(conn_dep)):
-    return {"text": concordance.search_by_metadata(conn, req.searchString, req.limit)}
+def c_search_metadata(req: MetadataRequest) -> dict[str, str]:
+    songs = repository.get_songs()
+    return {"text": concordance.search_by_metadata(req.searchString, songs, req.limit)}
+
+
+@app.post("/api/concordance/word-index")
+def c_word_index(req: WordIndexRequest) -> dict[str, str]:
+    return {"text": concordance.show_word_index(req.word, req.songIds, req.indexMode, req.limit)}
 
 
 @app.post("/api/concordance/full-lyrics")
-def full_lyrics(req: models.SongIdsRequest, conn=Depends(conn_dep)):
-    return concordance.show_full_song_lyrics(conn, req.songIds)
+def c_full_lyrics(req: SongIdsRequest) -> dict[str, Any]:
+    songs = repository.get_songs()
+    return concordance.show_full_song_lyrics(req.songIds, songs)
 
 
-# --- Backup / restore -------------------------------------------------------
+# --------------------------------------------------------------------------
+# Import / export (XML backup)
+# --------------------------------------------------------------------------
 @app.get("/api/export.xml")
-def export_xml(conn=Depends(conn_dep)):
-    xml = xml_io.export_xml(conn)
-    return PlainTextResponse(xml, media_type="application/xml")
+def export_xml() -> Response:
+    xml = xml_io.export_xml()
+    return Response(
+        content=xml,
+        media_type="application/xml",
+        headers={"Content-Disposition": 'attachment; filename="backup.xml"'},
+    )
 
 
-@app.post("/api/import")
-async def import_xml(file: UploadFile, conn=Depends(conn_dep)):
-    content = await file.read()
+@app.post("/api/import", status_code=204)
+async def import_xml(file: UploadFile = File(...)) -> Response:
+    raw = await file.read()
     try:
-        result = xml_io.import_xml(conn, content)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"ok": True, "imported": result}
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="File could not be read as UTF-8 text.")
+    xml_io.import_xml(text)
+    return Response(status_code=204)

@@ -1,89 +1,112 @@
 # Concordance backend (Python + FastAPI + Oracle)
 
-This is the Python backend for the lyrics concordance / retrieval project. It
-replaces the old in-browser SQLite logic: all data now lives in **Oracle XE**
-and is served over HTTP to the existing React/Next.js frontend (`/src`).
+Python rewrite of the original in-browser TypeScript/SQLite backend. All data
+and query logic now runs server-side in Python against an Oracle database, using
+[python-oracledb](https://python-oracledb.readthedocs.io/) in **thin mode** (no
+Oracle Instant Client required).
 
-- Language: **Python 3.10+**, FastAPI
-- Database: **Oracle XE** via `python-oracledb` (thin mode — no Oracle client needed)
-- Schema: matches the approved ER diagram (Songs, Words, Word_Occurrences,
-  Word_Groups, Word_Group_Members, Phrases, Phrase_Occurrences) plus a 1:1
-  `song_lyrics` table holding the raw text.
+## Layout
 
-## 1. Prerequisites
+```
+server/
+  requirements.txt
+  .env.example          # copy to .env and fill in your Oracle credentials
+  app/
+    config.py           # env-var configuration (+ tiny .env loader)
+    db.py               # connection pool, schema DDL, query helpers
+    text_utils.py       # tokenization (matches the original exactly)
+    repository.py       # songs/words/occurrences/groups/phrases data layer
+    concordance.py      # search / index / statistics logic
+    xml_io.py           # XML backup import/export (backup.xml compatible)
+    main.py             # FastAPI app + HTTP endpoints + CORS
+```
 
-- An Oracle XE / Free instance running locally (e.g. the `gvenzl/oracle-xe`
-  Docker image or a native install), reachable at `localhost:1521`.
-- A database user/schema for the app, e.g.:
+## Prerequisites
 
-  ```sql
-  CREATE USER concordance IDENTIFIED BY concordance;
-  GRANT CONNECT, RESOURCE TO concordance;
-  ALTER USER concordance QUOTA UNLIMITED ON USERS;
-  ```
+- Python 3.11+
+- An Oracle database you can reach. Any of these work:
+  - Oracle Database 23ai Free / XE running locally (e.g. via Docker)
+  - A university / cloud Oracle instance
+- A schema/user the app can create tables in.
 
-## 2. Configure
+### Quick Oracle via Docker (optional)
+
+```bash
+docker run -d --name oracle-free -p 1521:1521 \
+  -e ORACLE_PWD=concordance \
+  container-registry.oracle.com/database/free:latest
+# DSN for the example user below: localhost:1521/FREEPDB1
+```
+
+## Setup
 
 ```bash
 cd server
-cp .env.example .env      # then edit credentials / DSN
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+
+cp .env.example .env
+# edit .env: set ORACLE_USER / ORACLE_PASSWORD / ORACLE_DSN
 ```
 
-`.env` keys:
+Example `.env` for a local Oracle Free PDB:
 
-| Key                | Example                  | Meaning                          |
-| ------------------ | ------------------------ | -------------------------------- |
-| `ORACLE_USER`      | `concordance`            | DB user                          |
-| `ORACLE_PASSWORD`  | `concordance`            | DB password                      |
-| `ORACLE_DSN`       | `localhost:1521/XEPDB1`  | Easy-connect `host:port/service` |
-| `API_CORS_ORIGINS` | `*`                      | Allowed frontend origins         |
+```
+ORACLE_USER=concordance
+ORACLE_PASSWORD=concordance
+ORACLE_DSN=localhost:1521/FREEPDB1
+CORS_ORIGINS=http://localhost:9002
+```
 
-## 3. Run
+The tables (and a helper view) are created automatically on startup if they
+don't already exist — no manual DDL step needed.
+
+## Run
 
 ```bash
-cd server
-source .venv/bin/activate
-uvicorn app.main:app --reload --port 8000
+# from the server/ directory, with the venv active
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The tables are created automatically on first startup (idempotent). The
-frontend talks to `http://localhost:8000` by default (`NEXT_PUBLIC_API_BASE`).
+Interactive API docs are then available at http://localhost:8000/docs.
 
-Interactive API docs: <http://localhost:8000/docs>.
+## How the front end talks to it
 
-## 4. How the phrase-occurrence table stays in sync
-
-Per the reviewer's note, `phrase_occurrences` must always be current — whether a
-**new phrase** or a **new song** is added, the match search runs and the table
-is updated:
-
-- Adding a song (`POST /api/songs`) ingests its words, then
-  `phrases.sync_phrases_for_song` scans the new song against **every** phrase.
-- Adding a phrase (`POST /api/phrases`) triggers
-  `phrases.sync_song_for_phrase`, scanning the new phrase against **every** song.
-- Deleting a song or phrase removes its rows via `ON DELETE CASCADE`.
-- An XML restore rebuilds everything through the same code path, so the
-  invariant survives backups too.
-
-The reviewer also noted the matching can be done **live** instead of stored.
-That same logic lives in `phrases.match_phrase_in_song`, which reads only
-`word_occurrences` — so the stored table and the live query can never diverge.
-
-## 5. Project layout
+The React app (repo root) calls this backend through thin TypeScript HTTP-client
+services in `src/backend/apis/`. Point them at this server with:
 
 ```
-server/app/
-  main.py          FastAPI app + every HTTP endpoint
-  config.py        env / .env loading
-  db.py            oracledb connection pool + helpers
-  schema.py        idempotent DDL (the ER diagram)
-  text.py          tokeniser + verse/line/offset logic
-  models.py        Pydantic request models (match the frontend payloads)
-  repository.py    CRUD + song ingestion
-  phrases.py       phrase-occurrence synchronisation (the reviewer's note)
-  concordance.py   search / index / statistics
-  xml_io.py        XML backup (export) and restore (import)
+# in the repo root, e.g. .env.local for Next.js
+NEXT_PUBLIC_API_BASE=http://localhost:8000
 ```
+
+If unset, the client defaults to `http://localhost:8000`.
+
+## Schema (matches the approved design document)
+
+| Table                | Columns                                                                 |
+|----------------------|------------------------------------------------------------------------|
+| `songs`              | s_id (PK), title, artist, album, release_year; UNIQUE(title, artist)   |
+| `words`              | w_id (PK), word; UNIQUE(word)                                           |
+| `word_occurrences`   | s_id (FK), w_id (FK), w_position, line_number, char_offset, paragraph_number; PK(s_id, w_position) |
+| `word_groups`        | g_id (PK), name; UNIQUE(name)                                           |
+| `word_group_members` | g_id (FK), w_id (FK); PK(g_id, w_id)                                    |
+| `phrases`            | p_id (PK), phrase; UNIQUE(phrase)                                       |
+| `phrase_occurrences` | s_id (FK), p_id (FK), p_position; PK(s_id, p_id, p_position)            |
+
+All foreign keys use `ON DELETE CASCADE`. `paragraph_number` is kept in
+`word_occurrences` (beyond the minimal ERD) to power the structural
+"verse / line-within-verse" queries required by the spec.
+
+## Phrase occurrences stay up to date (teacher's note)
+
+Per the reviewer's comment, `phrase_occurrences` is always kept current:
+
+- **Adding a song** indexes every existing phrase into the new song.
+- **Adding a phrase** indexes it across every existing song.
+
+Both happen inside the same transaction as the insert (see
+`repository._index_all_phrases_in_song` and `_index_phrase_in_all_songs`), so
+the table can never drift out of sync. The underlying `word_occurrences` table
+is also available if you ever want to verify matches with a live query instead.
